@@ -31,23 +31,51 @@ export const BudgetTracker: React.FC<BudgetTrackerProps> = ({
   const [newLimit, setNewLimit] = useState('');
   const [submittingAdd, setSubmittingAdd] = useState(false);
 
-  const spendingByCategory = useMemo(() => {
-    return transactions.reduce((acc, t) => {
-      // Only sum transactions tagged as 'expense' for budget tracking
-      if (t.type === 'expense') {
-        acc[t.category as string] = (acc[t.category as string] || 0) + (Number(t.amount) || 0);
+  const roundCurrency = (value: number) => Math.round(value * 100) / 100;
+
+  const formatCurrency = (value: number) => {
+    const rounded = roundCurrency(value);
+    const absFormatted = Math.abs(rounded).toLocaleString(undefined, {
+      minimumFractionDigits: 0,
+      maximumFractionDigits: 2,
+    });
+    return rounded < 0 ? `-$${absFormatted}` : `$${absFormatted}`;
+  };
+
+  const categoryTotals = useMemo(() => {
+    const expenses: Record<string, number> = {};
+    const incomes: Record<string, number> = {};
+
+    const addAmount = (map: Record<string, number>, category: string, amount: number) => {
+      map[category] = (map[category] || 0) + amount;
+    };
+
+    transactions.forEach(t => {
+      if (t.type !== 'expense' && t.type !== 'income') return;
+      const targetMap = t.type === 'expense' ? expenses : incomes;
+
+      if (t.splits && Array.isArray(t.splits) && (t.splits as any[]).length > 0) {
+        (t.splits as any[]).forEach((s: any) => {
+          const cat = s.category || t.category || 'General';
+          addAmount(targetMap, cat, Number(s.amount) || 0);
+        });
+      } else {
+        addAmount(targetMap, t.category as string, Number(t.amount) || 0);
       }
-      return acc;
-    }, {} as Record<string, number>);
+    });
+
+    return { expenses, incomes };
   }, [transactions]);
 
   // Determine active displayed categories:
-  // Show categories that have active spending in this period OR have an active budget limit set (> 0)
+  // Show categories that have active expense spending, an active budget limit (> 0),
+  // or a budgetable expense category with income/refunds in this period
   const displayedCategories = useMemo(() => {
+    const budgetableCategorySet = new Set(categories);
     const allKnown = new Set([
       ...categories,
       ...budgets.map(b => b.category),
-      ...Object.keys(spendingByCategory)
+      ...Object.keys(categoryTotals.expenses),
     ]);
 
     return Array.from(allKnown)
@@ -55,15 +83,15 @@ export const BudgetTracker: React.FC<BudgetTrackerProps> = ({
         // Exclude system non-budgetable categories
         if (cat === 'Savings' || cat === 'Transfer') return false;
 
-        const spent = spendingByCategory[cat] || 0;
-        const hasBudget = budgets.some(b => 
+        const expense = categoryTotals.expenses[cat] || 0;
+        const income = categoryTotals.incomes[cat] || 0;
+        const hasBudget = budgets.some(b =>
           b.category.trim().toLowerCase() === cat.trim().toLowerCase() && Number(b.limit_amount) > 0
         );
-        // Only show if there is actual expense spending OR an active budget exists
-        return spent > 0 || hasBudget;
+        return expense > 0 || hasBudget || (budgetableCategorySet.has(cat) && income > 0);
       })
       .sort((a, b) => a.localeCompare(b));
-  }, [categories, budgets, spendingByCategory]);
+  }, [categories, budgets, categoryTotals]);
 
   // Categories available to add a new budget for (categories without active budget)
   const availableCategoriesToAdd = useMemo(() => {
@@ -79,15 +107,16 @@ export const BudgetTracker: React.FC<BudgetTrackerProps> = ({
   }, [allCategories, categories, budgets]);
 
   const totalBudgeted = budgets.reduce((acc, b) => acc + (b.limit_amount > 0 ? b.limit_amount : 0), 0);
-  
-  // Total spent across all expense categories (excluding system categories)
-  const allExpenseCategories = useMemo(() => {
-    return Array.from(new Set([...categories, ...Object.keys(spendingByCategory)]))
-      .filter(c => c !== 'Savings' && c !== 'Transfer');
-  }, [categories, spendingByCategory]);
 
-  const totalSpent = allExpenseCategories.reduce((acc, cat) => acc + (spendingByCategory[cat] || 0), 0);
-  const totalPercentage = totalBudgeted > 0 ? Math.min((totalSpent / totalBudgeted) * 100, 100) : 0;
+  // Total net spent (Expense - Income) across displayed budget/expense categories
+  const totalSpent = roundCurrency(
+    displayedCategories.reduce((acc, cat) => {
+      const expense = categoryTotals.expenses[cat] || 0;
+      const income = categoryTotals.incomes[cat] || 0;
+      return acc + (expense - income);
+    }, 0)
+  );
+  const totalPercentage = totalBudgeted > 0 ? Math.max(0, Math.min((totalSpent / totalBudgeted) * 100, 100)) : 0;
   const isTotalOver = totalSpent > totalBudgeted && totalBudgeted > 0;
 
   const handleSave = async (category: string) => {
@@ -114,9 +143,11 @@ export const BudgetTracker: React.FC<BudgetTrackerProps> = ({
 
   const handleDelete = async (category: string) => {
     setError(null);
-    const spent = spendingByCategory[category] || 0;
-    const confirmMessage = spent > 0 
-      ? `"${category}" currently has $${spent.toLocaleString()} spent in this period. Are you sure you want to remove its budget limit?`
+    const expense = categoryTotals.expenses[category] || 0;
+    const income = categoryTotals.incomes[category] || 0;
+    const spent = roundCurrency(expense - income);
+    const confirmMessage = spent !== 0
+      ? `"${category}" currently has ${formatCurrency(spent)} net spent in this period. Are you sure you want to remove its budget limit?`
       : `Are you sure you want to remove the budget for "${category}"?`;
 
     if (!window.confirm(confirmMessage)) return;
@@ -194,7 +225,7 @@ export const BudgetTracker: React.FC<BudgetTrackerProps> = ({
           <span className="text-[10px] font-bold text-gray-400 uppercase block">Total Utilization</span>
           <div className="flex items-center gap-2">
             <span className={`text-sm font-extrabold ${isTotalOver ? 'text-red-600' : 'text-indigo-600'}`}>
-              ${totalSpent.toLocaleString()} / ${totalBudgeted.toLocaleString()}
+              {formatCurrency(totalSpent)} / ${totalBudgeted.toLocaleString()}
             </span>
             <div className="w-24 h-1.5 bg-gray-100 dark:bg-gray-700 rounded-full overflow-hidden">
               <div 
@@ -290,7 +321,7 @@ export const BudgetTracker: React.FC<BudgetTrackerProps> = ({
         </form>
       )}
 
-      <div className="max-h-[330px] overflow-y-auto pr-2">
+      <div className="max-h-[420px] overflow-y-auto pr-2">
         {displayedCategories.length === 0 ? (
           <div className="text-center py-8 text-sm text-gray-400 italic">
             No category budgets or expenses recorded yet. Click "+ Add Budget" above to set a budget.
@@ -300,8 +331,12 @@ export const BudgetTracker: React.FC<BudgetTrackerProps> = ({
             {displayedCategories.map(category => {
               const budget = budgets.find(b => b.category.trim().toLowerCase() === category.trim().toLowerCase());
               const limit = budget?.limit_amount || 0;
-              const spent = spendingByCategory[category] || 0;
-              const percentage = limit > 0 ? Math.min((spent / limit) * 100, 100) : 0;
+              const expense = roundCurrency(categoryTotals.expenses[category] || 0);
+              const income = roundCurrency(categoryTotals.incomes[category] || 0);
+              const spent = roundCurrency(expense - income);
+              const rawPercentage = limit > 0 ? (spent / limit) * 100 : 0;
+              const barPercentage = Math.max(0, Math.min(rawPercentage, 100));
+              const displayPercentage = Math.max(0, rawPercentage);
               const isOver = spent > limit && limit > 0;
 
               return (
@@ -361,21 +396,36 @@ export const BudgetTracker: React.FC<BudgetTrackerProps> = ({
                       </div>
                     )}
                   </div>
-                  <div className="flex justify-between text-xs text-gray-500 dark:text-gray-400 mb-1 transition-colors">
-                    <span className="transition-colors">Spent: ${spent.toLocaleString()}</span>
-                    {limit > 0 ? (
-                      <span className={isOver ? 'text-red-600 font-bold' : ''}>
-                        {percentage.toFixed(0)}%
+                  {/* 1st Line: Spent (Expense - Income) in Gold with Limit progress */}
+                  <div className="mb-2">
+                    <div className="flex justify-between text-xs font-semibold mb-1 transition-colors">
+                      <span className="text-amber-600 dark:text-amber-400 transition-colors">
+                        Spent: {formatCurrency(spent)}
                       </span>
-                    ) : (
-                      <span className="italic opacity-50 text-[10px] dark:text-gray-500 transition-colors">No Limit</span>
-                    )}
+                      {limit > 0 ? (
+                        <span className={isOver ? 'text-red-600 dark:text-red-400 font-bold' : 'text-amber-600 dark:text-amber-400'}>
+                          {displayPercentage.toFixed(0)}%
+                        </span>
+                      ) : (
+                        <span className="italic opacity-50 text-[10px] text-gray-500 dark:text-gray-400 transition-colors">No Limit</span>
+                      )}
+                    </div>
+                    <div className="w-full h-2 bg-gray-200 dark:bg-gray-600 rounded-full overflow-hidden transition-colors">
+                      <div
+                        className={`h-full transition-all duration-500 ${isOver ? 'bg-red-500' : 'bg-amber-400'}`}
+                        style={{ width: `${barPercentage}%` }}
+                      />
+                    </div>
                   </div>
-                  <div className="w-full h-2 bg-gray-200 dark:bg-gray-600 rounded-full overflow-hidden transition-colors">
-                    <div 
-                      className={`h-full transition-all duration-500 ${isOver ? 'bg-red-500' : 'bg-green-500'}`} 
-                      style={{ width: `${percentage}%` }} 
-                    />
+
+                  {/* 2nd Line: Expense in Red */}
+                  <div className="flex justify-between text-xs font-medium text-red-600 dark:text-red-400 mb-0.5 transition-colors">
+                    <span>Expense: {formatCurrency(expense)}</span>
+                  </div>
+
+                  {/* 3rd Line: Income in Green */}
+                  <div className="flex justify-between text-xs font-medium text-green-600 dark:text-green-400 transition-colors">
+                    <span>Income: {formatCurrency(income)}</span>
                   </div>
                 </div>
               );

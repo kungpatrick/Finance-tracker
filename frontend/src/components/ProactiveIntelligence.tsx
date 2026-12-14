@@ -22,24 +22,39 @@ export const ProactiveIntelligence: React.FC<ProactiveIntelligenceProps> = ({
   const insights = useMemo(() => {
     const list: { type: 'alert' | 'insight'; message: string; action?: { type: string; title: string; contextName?: string; initialData?: any } }[] = [];
 
-    // 1. Budget Alerts
-    const spendingByCategory = transactions
-      .filter(t => t.type === 'expense')
-      .reduce((acc, t) => {
-        acc[t.category] = (acc[t.category] || 0) + Number(t.amount);
-        return acc;
-      }, {} as Record<string, number>);
+    // 1. Budget Alerts (using net spent = Expense - Income to match Category Budgets)
+    const netSpentByCategory = transactions.reduce((acc, t) => {
+      if (t.type !== 'expense' && t.type !== 'income') return acc;
+      const sign = t.type === 'expense' ? 1 : -1;
+
+      const addAmount = (category: string, amount: number) => {
+        const key = category.trim().toLowerCase();
+        acc[key] = (acc[key] || 0) + sign * amount;
+      };
+
+      if (t.splits && Array.isArray(t.splits) && (t.splits as any[]).length > 0) {
+        (t.splits as any[]).forEach((s: any) => {
+          const cat = s.category || t.category || 'General';
+          addAmount(cat, Number(s.amount) || 0);
+        });
+      } else if (t.category) {
+        addAmount(t.category, Number(t.amount) || 0);
+      }
+
+      return acc;
+    }, {} as Record<string, number>);
 
     budgets.forEach(b => {
-      const spent = spendingByCategory[b.category] || 0;
+      if (!b.limit_amount || b.limit_amount <= 0) return;
+      const spent = Math.round((netSpentByCategory[b.category.trim().toLowerCase()] || 0) * 100) / 100;
       const percent = (spent / b.limit_amount) * 100;
-      if (percent >= 90 && percent < 100) {
+      if (percent >= 90 && spent <= b.limit_amount) {
         list.push({
           type: 'alert',
           message: `Warning: You've used ${percent.toFixed(0)}% of your ${b.category} budget.`,
           action: { type: 'OPTIMIZE_BUDGET', title: 'Adjust Budget', contextName: b.category, initialData: b }
         });
-      } else if (percent >= 100) {
+      } else if (spent > b.limit_amount) {
         list.push({
           type: 'alert',
           message: `Critical: You've exceeded your ${b.category} budget by $${(spent - b.limit_amount).toFixed(2)}.`,
